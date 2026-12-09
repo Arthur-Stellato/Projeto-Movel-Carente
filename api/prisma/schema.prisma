@@ -74,6 +74,13 @@ enum StatusDenuncia {
   improcedente
 }
 
+enum TipoEventoAcesso {
+  login_ok
+  login_falho
+  dispositivo_novo
+  dispositivo_revogado
+}
+
 enum UF {
   AC
   AL
@@ -109,40 +116,44 @@ enum UF {
 // ============================================================
 
 model Usuario {
-  id                    String    @id @default(uuid()) @db.Uuid
-  email                 String    @unique @db.VarChar(255)
-  cpf                   String?   @unique @db.VarChar(11)
-  cnpj                  String?   @unique @db.VarChar(14)
-  senhaHash             String?   @map("senha_hash") @db.VarChar(255)
-  primeiroNome          String    @map("primeiro_nome") @db.VarChar(100)
-  ultimoNome            String    @map("ultimo_nome") @db.VarChar(100)
-  telefone              String?   @db.VarChar(20)
+  id                    String      @id @default(uuid()) @db.Uuid
+  email                 String      @unique @db.VarChar(255)
+  cpf                   String?     @unique @db.VarChar(11)
+  cnpj                  String?     @unique @db.VarChar(14)
+  senhaHash             String?     @map("senha_hash") @db.VarChar(255)
+  primeiroNome          String      @map("primeiro_nome") @db.VarChar(100)
+  ultimoNome            String      @map("ultimo_nome") @db.VarChar(100)
+  telefone              String?     @db.VarChar(20)
   tipo                  TipoUsuario @default(usuario)
-  genero                Genero    @default(prefiro_nao_dizer)
-  emailVerificado       Boolean   @default(false) @map("email_verificado")
-  ativo                 Boolean   @default(true)
-  tentativasLoginFalhas Int       @default(0) @map("tentativas_login_falhas")
-  bloqueadoAte          DateTime? @map("bloqueado_ate")
-  termosAceitosEm       DateTime? @map("termos_aceitos_em")
-  criadoEm              DateTime  @default(now()) @map("criado_em")
-  atualizadoEm          DateTime  @default(now()) @updatedAt @map("atualizado_em")
-  deletadoEm            DateTime? @map("deletado_em")
+  genero                Genero      @default(prefiro_nao_dizer)
+  emailVerificado       Boolean     @default(false) @map("email_verificado")
+  ativo                 Boolean     @default(true)
+  tentativasLoginFalhas Int         @default(0) @map("tentativas_login_falhas")
+  bloqueadoAte          DateTime?   @map("bloqueado_ate")
+  termosAceitosEm       DateTime?   @map("termos_aceitos_em")
+  criadoEm              DateTime    @default(now()) @map("criado_em")
+  atualizadoEm          DateTime    @default(now()) @updatedAt @map("atualizado_em")
+  deletadoEm            DateTime?   @map("deletado_em")
 
-  enderecos           Endereco[]
-  tokens              TokenUsuario[]
-  refreshTokens       RefreshToken[]
-  contasOauth         ContaOauth[]
-  logsAuditoria       LogAuditoria[]    @relation("AdminLogs")
-  itensDoacao         ItemDoacao[]      @relation("DoadorItens")
-  solicitacoes        SolicitacaoItem[] @relation("SolicitanteSolicitacoes")
-  notificacoes        Notificacao[]
-  denunciasFeitas     Denuncia[]        @relation("Denunciante")
-  denunciasRecebidas  Denuncia[]        @relation("UsuarioDenunciado")
-  denunciasAnalisadas Denuncia[]        @relation("AdminAnalise")
-  favoritos           Favorito[]
-  avaliacoesFeitas    Avaliacao[]       @relation("AvaliacoesFeitas")
-  avaliacoesRecebidas Avaliacao[]       @relation("AvaliacoesRecebidas")
-  mensagens           Mensagem[]
+  enderecos             Endereco[]
+  tokens                TokenUsuario[]
+  refreshTokens         RefreshToken[]
+  contasOauth           ContaOauth[]
+  logsAuditoria         LogAuditoria[]      @relation("AdminLogs")
+  itensDoacao           ItemDoacao[]        @relation("DoadorItens")
+  solicitacoes          SolicitacaoItem[]   @relation("SolicitanteSolicitacoes")
+  notificacoes          Notificacao[]
+  denunciasFeitas       Denuncia[]          @relation("Denunciante")
+  denunciasRecebidas    Denuncia[]          @relation("UsuarioDenunciado")
+  denunciasAnalisadas   Denuncia[]          @relation("AdminAnalise")
+  favoritos             Favorito[]
+  avaliacoesFeitas      Avaliacao[]         @relation("AvaliacoesFeitas")
+  avaliacoesRecebidas   Avaliacao[]         @relation("AvaliacoesRecebidas")
+  mensagens             Mensagem[]
+  limiteCodigosZeradoEm DateTime?           @map("limite_codigos_zerado_em")
+  dispositivos          Dispositivo[]
+  codigosDispositivo    CodigoDispositivo[]
+  eventosAcesso         EventoAcesso[]
 
   @@map("usuarios")
 }
@@ -207,32 +218,87 @@ enum StatusEventoOutbox {
 // Redis estiver fora do ar nesse momento, o evento simplesmente continua
 // pendente e é tentado de novo no próximo ciclo.
 model EventoOutbox {
-  id           String              @id @default(uuid()) @db.Uuid
-  tipo         String              @db.VarChar(50) // 'email' por enquanto; aberto pra outros tipos de job no futuro
+  id           String             @id @default(uuid()) @db.Uuid
+  tipo         String             @db.VarChar(50) // 'email' por enquanto; aberto pra outros tipos de job no futuro
   payload      Json
-  status       StatusEventoOutbox  @default(pendente)
-  tentativas   Int                 @default(0)
-  ultimoErro   String?             @db.VarChar(1000)
-  criadoEm     DateTime            @default(now()) @map("criado_em")
-  processadoEm DateTime?           @map("processado_em")
+  status       StatusEventoOutbox @default(pendente)
+  tentativas   Int                @default(0)
+  ultimoErro   String?            @db.VarChar(1000)
+  criadoEm     DateTime           @default(now()) @map("criado_em")
+  processadoEm DateTime?          @map("processado_em")
 
   @@index([status, criadoEm])
   @@map("eventos_outbox")
 }
 
 model RefreshToken {
-  id         String   @id @default(uuid()) @db.Uuid
-  usuarioId  String   @map("usuario_id") @db.Uuid
-  token      String   @unique @db.VarChar(500)
-  userAgent  String?  @map("user_agent") @db.VarChar(255)
-  ipOrigem   String?  @map("ip_origem") @db.VarChar(45)
-  expiraEm   DateTime @map("expira_em")
-  revogado   Boolean  @default(false)
-  criadoEm   DateTime @default(now()) @map("criado_em")
+  id            String       @id @default(uuid()) @db.Uuid
+  usuarioId     String       @map("usuario_id") @db.Uuid
+  token         String       @unique @db.VarChar(500)
+  userAgent     String?      @map("user_agent") @db.VarChar(255)
+  ipOrigem      String?      @map("ip_origem") @db.VarChar(45)
+  expiraEm      DateTime     @map("expira_em")
+  revogado      Boolean      @default(false)
+  criadoEm      DateTime     @default(now()) @map("criado_em")
+  dispositivoId String?      @map("dispositivo_id") @db.Uuid
+  dispositivo   Dispositivo? @relation(fields: [dispositivoId], references: [id], onDelete: SetNull)
 
   usuario Usuario @relation(fields: [usuarioId], references: [id], onDelete: Cascade)
 
   @@map("refresh_tokens")
+}
+
+model Dispositivo {
+  id                String    @id @default(uuid()) @db.Uuid
+  usuarioId         String    @map("usuario_id") @db.Uuid
+  identificadorHash String    @map("identificador_hash") @db.VarChar(64)
+  nome              String?   @db.VarChar(100)
+  confiavelEm       DateTime? @map("confiavel_em")
+  revogadoEm        DateTime? @map("revogado_em")
+  criadoEm          DateTime  @default(now()) @map("criado_em")
+  ultimoAcessoEm    DateTime  @default(now()) @map("ultimo_acesso_em")
+
+  usuario       Usuario             @relation(fields: [usuarioId], references: [id], onDelete: Cascade)
+  refreshTokens RefreshToken[]
+  codigos       CodigoDispositivo[]
+  eventos       EventoAcesso[]
+
+  @@unique([usuarioId, identificadorHash])
+  @@map("dispositivos")
+}
+
+model CodigoDispositivo {
+  id            String    @id @default(uuid()) @db.Uuid
+  usuarioId     String    @map("usuario_id") @db.Uuid
+  dispositivoId String    @map("dispositivo_id") @db.Uuid
+  codigoHash    String    @map("codigo_hash") @db.VarChar(64)
+  tentativas    Int       @default(0)
+  expiraEm      DateTime  @map("expira_em")
+  usadoEm       DateTime? @map("usado_em")
+  criadoEm      DateTime  @default(now()) @map("criado_em")
+
+  usuario     Usuario     @relation(fields: [usuarioId], references: [id], onDelete: Cascade)
+  dispositivo Dispositivo @relation(fields: [dispositivoId], references: [id], onDelete: Cascade)
+
+  @@index([usuarioId, criadoEm])
+  @@map("codigos_dispositivo")
+}
+
+model EventoAcesso {
+  id            String           @id @default(uuid()) @db.Uuid
+  usuarioId     String           @map("usuario_id") @db.Uuid
+  dispositivoId String?          @map("dispositivo_id") @db.Uuid
+  tipo          TipoEventoAcesso
+  ipOrigem      String?          @map("ip_origem") @db.VarChar(45)
+  userAgent     String?          @map("user_agent") @db.VarChar(255)
+  criadoEm      DateTime         @default(now()) @map("criado_em")
+
+  usuario     Usuario      @relation(fields: [usuarioId], references: [id], onDelete: Cascade)
+  dispositivo Dispositivo? @relation(fields: [dispositivoId], references: [id], onDelete: SetNull)
+
+  @@index([usuarioId, criadoEm])
+  @@index([criadoEm])
+  @@map("eventos_acesso")
 }
 
 /// Preparado para o futuro (login social) — não implementar agora
@@ -337,8 +403,8 @@ model SolicitacaoItem {
   respondidoEm  DateTime?         @map("respondido_em")
   criadoEm      DateTime          @default(now()) @map("criado_em")
 
-  item        ItemDoacao @relation(fields: [itemId], references: [id], onDelete: Cascade)
-  solicitante Usuario    @relation("SolicitanteSolicitacoes", fields: [solicitanteId], references: [id], onDelete: Cascade)
+  item        ItemDoacao  @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  solicitante Usuario     @relation("SolicitanteSolicitacoes", fields: [solicitanteId], references: [id], onDelete: Cascade)
   avaliacoes  Avaliacao[]
   mensagens   Mensagem[]
 
