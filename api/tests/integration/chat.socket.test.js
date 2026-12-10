@@ -35,8 +35,14 @@ afterEach(() => {
   while (socketsAbertos.length) socketsAbertos.pop().disconnect();
 });
 
+// ADR de dispositivos: o handshake exige o `did` no token e confere no banco que o
+// aparelho é confiável. Aqui todo token nasce de um aparelho confiável; os cenários
+// de aparelho revogado/conta inativa ficam em dispositivos.socket.test.js.
+const DISPOSITIVO_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+
 beforeEach(() => {
   prisma.usuario.findUnique.mockResolvedValue({ emailVerificado: true });
+  prisma.dispositivo.findFirst.mockResolvedValue({ id: DISPOSITIVO_ID });
 });
 
 function conectar(token) {
@@ -58,7 +64,7 @@ function aguardarEvento(socket, evento) {
 }
 
 function tokenPara(usuarioId, tipo = 'usuario') {
-  return gerarAccessToken({ id: usuarioId, tipo });
+  return gerarAccessToken({ id: usuarioId, tipo }, DISPOSITIVO_ID);
 }
 
 // IDs falsos, mas em formato de UUID de verdade (versão 4, variante correta)
@@ -93,7 +99,7 @@ describe('handshake autenticado', () => {
   });
 
   test('rejeita conexão com token expirado', async () => {
-    const tokenExpirado = jwt.sign({ sub: USUARIO_ID, tipo: 'usuario' }, process.env.JWT_SECRET, { expiresIn: '-1s' });
+    const tokenExpirado = jwt.sign({ sub: USUARIO_ID, tipo: 'usuario', did: DISPOSITIVO_ID }, process.env.JWT_SECRET, { expiresIn: '-1s' });
     await expect(conectar(tokenExpirado)).rejects.toThrow(/Token de acesso inválido ou expirado/);
   });
 });

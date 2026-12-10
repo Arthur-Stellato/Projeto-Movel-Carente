@@ -3,6 +3,7 @@ const { Worker } = require('bullmq');
 const conexaoRedis = require('../lib/redis');
 const { enviarEmail } = require('../lib/email');
 const { iniciarDispatcherOutbox } = require('../lib/outboxDispatcher');
+const { limparEventosAcessoAntigos } = require('../lib/eventosAcesso');
 const logger = require('../lib/logger');
 
 const worker = new Worker(
@@ -29,3 +30,15 @@ logger.info('[EMAIL WORKER] Aguardando emails para enviar...');
 // direto, então uma queda do Redis nunca mais trava um request HTTP.
 iniciarDispatcherOutbox();
 logger.info('[EMAIL WORKER] Dispatcher de outbox iniciado');
+
+// Retenção dos eventos de acesso (6 meses, ADR de dispositivos): uma limpeza por
+// dia, no mesmo processo — sem cron nem job novo. Roda uma vez no boot também.
+// ponytail: se o worker reiniciar toda hora, a limpeza roda a cada boot (inofensivo,
+// é um deleteMany indexado por criado_em).
+const UM_DIA_MS = 24 * 60 * 60 * 1000;
+const limparEventos = () =>
+  limparEventosAcessoAntigos()
+    .then((n) => n > 0 && logger.info({ removidos: n }, '[eventosAcesso] Eventos antigos removidos'))
+    .catch((err) => logger.error({ err }, '[eventosAcesso] Falha na limpeza de eventos antigos'));
+setInterval(limparEventos, UM_DIA_MS);
+limparEventos();

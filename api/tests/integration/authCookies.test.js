@@ -3,6 +3,11 @@ const bcrypt = require('bcrypt');
 const app = require('../../src/app');
 const prisma = require('../../src/lib/prisma');
 
+// Aparelho já confirmado: sem o cookie dispositivoId, o login cairia no fluxo de
+// confirmação por código (coberto em dispositivos.test.js).
+const COOKIE_APARELHO = `dispositivoId=${'a'.repeat(64)}`;
+const APARELHO_CONFIAVEL = { id: 'disp-1', usuarioId: 'usuario-1', confiavelEm: new Date(), revogadoEm: null };
+
 const USUARIO_FAKE = {
   id: 'usuario-1',
   email: 'joana@example.com',
@@ -21,9 +26,10 @@ describe('POST /auth/login — entrega do refresh token via cookie httpOnly', ()
     prisma.usuario.findUnique.mockResolvedValue(USUARIO_FAKE);
     prisma.usuario.update.mockResolvedValue({});
     prisma.refreshToken.create.mockResolvedValue({});
+    prisma.dispositivo.findUnique.mockResolvedValue(APARELHO_CONFIAVEL);
     jest.spyOn(bcrypt, 'compare').mockResolvedValue(true);
 
-    const res = await request(app).post('/auth/login').send({ email: 'joana@example.com', senha: '12345678' });
+    const res = await request(app).post('/auth/login').set('Cookie', COOKIE_APARELHO).send({ email: 'joana@example.com', senha: '12345678' });
 
     expect(res.status).toBe(200);
     expect(res.body.accessToken).toEqual(expect.any(String));
@@ -35,9 +41,10 @@ describe('POST /auth/login — entrega do refresh token via cookie httpOnly', ()
     prisma.usuario.findUnique.mockResolvedValue(USUARIO_FAKE);
     prisma.usuario.update.mockResolvedValue({});
     prisma.refreshToken.create.mockResolvedValue({});
+    prisma.dispositivo.findUnique.mockResolvedValue(APARELHO_CONFIAVEL);
     jest.spyOn(bcrypt, 'compare').mockResolvedValue(true);
 
-    const res = await request(app).post('/auth/login').send({ email: 'joana@example.com', senha: '12345678' });
+    const res = await request(app).post('/auth/login').set('Cookie', COOKIE_APARELHO).send({ email: 'joana@example.com', senha: '12345678' });
 
     const cookies = res.headers['set-cookie'];
     expect(cookies).toBeDefined();
@@ -75,9 +82,10 @@ describe('POST /auth/refresh — lê o refresh token do cookie, não do corpo', 
     prisma.refreshToken.create.mockResolvedValue({});
     jest.spyOn(bcrypt, 'compare').mockResolvedValue(true);
 
+    prisma.dispositivo.findUnique.mockResolvedValue(APARELHO_CONFIAVEL);
     const agent = request.agent(app); // agente persiste cookies entre chamadas, igual navegador
 
-    const resLogin = await agent.post('/auth/login').send({ email: 'joana@example.com', senha: '12345678' });
+    const resLogin = await agent.post('/auth/login').set('Cookie', COOKIE_APARELHO).send({ email: 'joana@example.com', senha: '12345678' });
     expect(resLogin.status).toBe(200);
     const cookieAposLogin = resLogin.headers['set-cookie'].find((c) => c.startsWith('refreshToken='));
 
@@ -134,8 +142,9 @@ describe('POST /auth/logout — lê do cookie e limpa o cookie na resposta', () 
     prisma.usuario.findUnique.mockResolvedValue(USUARIO_FAKE);
     prisma.usuario.update.mockResolvedValue({});
     prisma.refreshToken.create.mockResolvedValue({});
+    prisma.dispositivo.findUnique.mockResolvedValue(APARELHO_CONFIAVEL);
     jest.spyOn(bcrypt, 'compare').mockResolvedValue(true);
-    await agent.post('/auth/login').send({ email: 'joana@example.com', senha: '12345678' });
+    await agent.post('/auth/login').set('Cookie', COOKIE_APARELHO).send({ email: 'joana@example.com', senha: '12345678' });
 
     prisma.refreshToken.updateMany.mockResolvedValue({ count: 1 });
     const resLogout = await agent.post('/auth/logout').send({});

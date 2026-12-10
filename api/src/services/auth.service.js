@@ -1,10 +1,16 @@
 const bcrypt = require('bcrypt');
 const prisma = require('../lib/prisma');
-const { gerarAccessToken, gerarRefreshTokenOpaco, gerarTokenAleatorio, hashearToken } = require('../lib/token');
+const {
+  gerarAccessToken, gerarRefreshTokenOpaco, gerarTokenAleatorio, hashearToken,
+  gerarIdentificadorDispositivo, hashearCodigo, codigosIguais,
+} = require('../lib/token');
 const { registrarEventoOutbox } = require('../lib/outbox');
-const { sanitizarUsuario } = require('../lib/sanitizar');
+const { sanitizarUsuario, escaparHtml } = require('../lib/sanitizar');
 const { normalizarEmail } = require('../lib/validadores');
 const { origensPermitidas } = require('../lib/origensPermitidas');
+const { nomeDoDispositivo, registrarEventoAcesso } = require('../lib/eventosAcesso');
+const { desconectarUsuario } = require('../lib/sessoesSocket');
+const logger = require('../lib/logger');
 
 const SALT_ROUNDS = 10;
 const MAX_TENTATIVAS_LOGIN = 5;
@@ -12,6 +18,14 @@ const BLOQUEIO_MINUTOS = 15;
 const REFRESH_TOKEN_DIAS = 7;
 const RECUPERACAO_SENHA_MINUTOS = 30;
 const VERIFICACAO_EMAIL_HORAS = 24;
+
+// ADR de dispositivos confiáveis: aparelho desconhecido só ganha sessão depois de
+// confirmar um código enviado por e-mail.
+const CODIGO_DISPOSITIVO_MINUTOS = 15;
+const MAX_TENTATIVAS_CODIGO = 3;
+const LIMITE_CODIGOS_POR_HORA = 5;
+const LIMITE_CODIGOS_POR_DIA = 10;
+const FORMATO_IDENTIFICADOR = /^[0-9a-f]{64}$/;
 
 const { ErroDominio } = require('../lib/erros');
 class ErroAutenticacao extends ErroDominio {}
@@ -33,14 +47,23 @@ const HASH_DUMMY_PARA_TIMING = bcrypt.hashSync('nenhuma-conta-usa-esta-senha', S
 // senha de verdade — um jeito de enumerar contas cadastradas mesmo com a
 // mensagem de erro genérica. Só depois de provar que conhece a senha é que
 // faz sentido (e é seguro) contar por que o login não pode prosseguir.
-async function login({ email, senha, userAgent, ipOrigem }) {
+//
+// DISPOSITIVO: com a senha provada, o aparelho é identificado pelo cookie
+// `dispositivoId`. Aparelho confiável entra direto; aparelho novo (ou revogado) NÃO
+// recebe token nenhum — recebe um código por e-mail e a resposta { dispositivoPendente }.
+// Se o e-mail atrasar, o login espera: nunca passa sem o código. O fluxo termina em
+// confirmarDispositivo().
+async function login({ email, senha, userAgent, ipOrigem, identificadorDispositivo }) {
   const usuario = await prisma.usuario.findUnique({ where: { email: normalizarEmail(email) } });
 
   const senhaValida = await bcrypt.compare(senha, usuario?.senhaHash || HASH_DUMMY_PARA_TIMING);
 
   // Mensagem genérica propositalmente, para não revelar se o email existe
   if (!usuario || !usuario.senhaHash || !senhaValida) {
-    if (usuario) await registrarTentativaFalha(usuario);
+    if (usuario) {
+      await registrarTentativaFalha(usuario);
+      await registrarEventoAcesso({ usuarioId: usuario.id, tipo: 'login_falho', ipOrigem, userAgent });
+    }
     throw new ErroAutenticacao('Email ou senha inválidos', 401);
   }
 
@@ -67,9 +90,174 @@ async function login({ email, senha, userAgent, ipOrigem }) {
     data: { tentativasLoginFalhas: 0, bloqueadoAte: null },
   });
 
-  const accessToken = gerarAccessToken(usuario);
-  const refreshToken = await criarRefreshToken(usuario.id, userAgent, ipOrigem);
+  // Cookie fora do formato esperado (adulterado, lixo) é ignorado: nasce um
+  // identificador novo, e o aparelho cai no caminho "desconhecido".
+  const identificador = FORMATO_IDENTIFICADOR.test(identificadorDispositivo || '')
+    ? identificadorDispositivo
+    : gerarIdentificadorDispositivo();
+  const identificadorHash = hashearToken(identificador);
 
+  const dispositivo = await prisma.dispositivo.findUnique({
+    where: { usuarioId_identificadorHash: { usuarioId: usuario.id, identificadorHash } },
+  });
+
+  if (dispositivo?.confiavelEm && !dispositivo.revogadoEm) {
+    await prisma.dispositivo.update({ where: { id: dispositivo.id }, data: { ultimoAcessoEm: new Date() } });
+    await registrarEventoAcesso({ usuarioId: usuario.id, dispositivoId: dispositivo.id, tipo: 'login_ok', ipOrigem, userAgent });
+
+    const accessToken = gerarAccessToken(usuario, dispositivo.id);
+    const refreshToken = await criarRefreshToken(usuario.id, userAgent, ipOrigem, dispositivo.id);
+    return { usuario: sanitizarUsuario(usuario), accessToken, refreshToken, identificadorDispositivo: identificador };
+  }
+
+  return pedirConfirmacaoDispositivo(usuario, identificador, identificadorHash, { userAgent, ipOrigem });
+}
+
+// Aparelho desconhecido: confere os tetos, cria (ou reaproveita) o registro do
+// aparelho e manda o código. Os tetos são POR CONTA, não por aparelho — o cliente
+// escolhe o cookie, então limpar o cookie (ou aba anônima) criaria "aparelhos novos"
+// à vontade e zeraria qualquer limite por aparelho. Trocar a senha zera a contagem
+// (limiteCodigosZeradoEm), pra o dono não ficar travado depois de expulsar o invasor.
+async function pedirConfirmacaoDispositivo(usuario, identificador, identificadorHash, { userAgent, ipOrigem }) {
+  const agora = Date.now();
+  const desde = (ms) => {
+    const inicio = new Date(agora - ms);
+    const zerado = usuario.limiteCodigosZeradoEm;
+    return zerado && zerado > inicio ? zerado : inicio;
+  };
+  const [naHora, noDia] = await Promise.all([
+    prisma.codigoDispositivo.count({ where: { usuarioId: usuario.id, criadoEm: { gt: desde(60 * 60 * 1000) } } }),
+    prisma.codigoDispositivo.count({ where: { usuarioId: usuario.id, criadoEm: { gt: desde(24 * 60 * 60 * 1000) } } }),
+  ]);
+  if (naHora >= LIMITE_CODIGOS_POR_HORA || noDia >= LIMITE_CODIGOS_POR_DIA) {
+    throw new ErroAutenticacao(
+      'Muitos códigos solicitados para esta conta. Tente novamente mais tarde',
+      429,
+      'LIMITE_CODIGOS_DISPOSITIVO'
+    );
+  }
+
+  // upsert (não find + create): dois logins simultâneos do mesmo aparelho novo não
+  // estouram a unique (usuarioId, identificadorHash).
+  const dispositivo = await prisma.dispositivo.upsert({
+    where: { usuarioId_identificadorHash: { usuarioId: usuario.id, identificadorHash } },
+    update: {},
+    create: { usuarioId: usuario.id, identificadorHash, nome: nomeDoDispositivo(userAgent) },
+  });
+
+  const codigo = gerarTokenAleatorio();
+  const expiraEm = new Date(agora + CODIGO_DISPOSITIVO_MINUTOS * 60000);
+
+  await prisma.$transaction([
+    // Código anterior ainda não usado deste aparelho morre: vale sempre o mais recente.
+    prisma.codigoDispositivo.updateMany({
+      where: { dispositivoId: dispositivo.id, usadoEm: null },
+      data: { usadoEm: new Date() },
+    }),
+    prisma.codigoDispositivo.create({
+      data: { usuarioId: usuario.id, dispositivoId: dispositivo.id, codigoHash: hashearCodigo(codigo), expiraEm },
+    }),
+    prisma.eventoAcesso.create({
+      data: {
+        usuarioId: usuario.id,
+        dispositivoId: dispositivo.id,
+        tipo: 'dispositivo_novo',
+        ipOrigem,
+        userAgent: userAgent ? userAgent.slice(0, 255) : null,
+      },
+    }),
+    registrarEventoOutbox('email', {
+      para: usuario.email,
+      assunto: 'Confirme seu novo dispositivo — MóvelCarente',
+      html: `
+        <p>Olá, ${escaparHtml(usuario.primeiroNome)}!</p>
+        <p>Alguém acabou de entrar na sua conta com a senha correta a partir de um dispositivo novo:
+           <strong>${escaparHtml(nomeDoDispositivo(userAgent))}</strong> (IP ${escaparHtml(ipOrigem)}).</p>
+        <p>Se foi você, digite o código abaixo na tela de login (válido por ${CODIGO_DISPOSITIVO_MINUTOS} minutos; se pedir de novo, vale só o mais recente):</p>
+        <p><strong style="font-size: 24px; letter-spacing: 4px;">${codigo}</strong></p>
+        <p>Se NÃO foi você, não passe o código a ninguém e troque sua senha agora.</p>
+      `,
+    }),
+  ]);
+
+  return {
+    dispositivoPendente: true,
+    identificadorDispositivo: identificador,
+    // Mesmo opt-in explícito das outras rotas (EXPOR_TOKENS_DEV) — nunca por padrão.
+    ...(process.env.EXPOR_TOKENS_DEV === 'true' ? { codigoConfirmacao: codigo } : {}),
+  };
+}
+
+// Segunda etapa do login em aparelho novo: e-mail + código (+ o cookie do aparelho).
+// Não pede a senha de novo — o código só existe porque a senha já foi provada no
+// login, e ele tem 15 min e 3 tentativas. Toda falha devolve a MESMA mensagem
+// genérica (conta inexistente, aparelho sem código, código errado, expirado).
+async function confirmarDispositivo({ email, codigo, userAgent, ipOrigem, identificadorDispositivo }) {
+  const invalido = () => new ErroAutenticacao('Código inválido ou expirado', 401);
+
+  if (!FORMATO_IDENTIFICADOR.test(identificadorDispositivo || '')) throw invalido();
+
+  const usuario = await prisma.usuario.findUnique({ where: { email: normalizarEmail(email) } });
+  if (!usuario || !usuario.ativo) throw invalido();
+
+  const dispositivo = await prisma.dispositivo.findUnique({
+    where: { usuarioId_identificadorHash: { usuarioId: usuario.id, identificadorHash: hashearToken(identificadorDispositivo) } },
+  });
+  if (!dispositivo) throw invalido();
+
+  const registro = await prisma.codigoDispositivo.findFirst({
+    where: { dispositivoId: dispositivo.id, usadoEm: null, expiraEm: { gt: new Date() } },
+    orderBy: { criadoEm: 'desc' },
+  });
+  if (!registro) throw invalido();
+
+  // A tentativa é consumida ANTES de comparar, num update condicional atômico
+  // (tentativas < máximo). Ler, comparar e só depois incrementar deixaria requisições
+  // paralelas passarem de 3 chutes.
+  const tentativa = await prisma.codigoDispositivo.updateMany({
+    where: { id: registro.id, usadoEm: null, tentativas: { lt: MAX_TENTATIVAS_CODIGO } },
+    data: { tentativas: { increment: 1 } },
+  });
+  if (tentativa.count === 0) throw invalido();
+  if (!codigosIguais(codigo, registro.codigoHash)) throw invalido();
+
+  // Uso único: duas confirmações simultâneas com o código certo só deixam uma passar.
+  const consumo = await prisma.codigoDispositivo.updateMany({
+    where: { id: registro.id, usadoEm: null },
+    data: { usadoEm: new Date() },
+  });
+  if (consumo.count === 0) throw invalido();
+
+  const agora = new Date();
+  await prisma.$transaction([
+    // revogadoEm = null: aparelho que o dono revogou e que volta a provar o código
+    // (senha + e-mail) é aceito de novo.
+    prisma.dispositivo.update({
+      where: { id: dispositivo.id },
+      data: { confiavelEm: agora, revogadoEm: null, ultimoAcessoEm: agora },
+    }),
+    prisma.eventoAcesso.create({
+      data: {
+        usuarioId: usuario.id,
+        dispositivoId: dispositivo.id,
+        tipo: 'login_ok',
+        ipOrigem,
+        userAgent: userAgent ? userAgent.slice(0, 255) : null,
+      },
+    }),
+    registrarEventoOutbox('email', {
+      para: usuario.email,
+      assunto: 'Novo dispositivo confirmado na sua conta — MóvelCarente',
+      html: `
+        <p>Olá, ${escaparHtml(usuario.primeiroNome)}!</p>
+        <p>Um novo dispositivo foi confirmado na sua conta: <strong>${escaparHtml(dispositivo.nome || nomeDoDispositivo(userAgent))}</strong> (IP ${escaparHtml(ipOrigem)}).</p>
+        <p>Se não foi você, troque sua senha agora e revogue o dispositivo na lista de dispositivos do seu perfil.</p>
+      `,
+    }),
+  ]);
+
+  const accessToken = gerarAccessToken(usuario, dispositivo.id);
+  const refreshToken = await criarRefreshToken(usuario.id, userAgent, ipOrigem, dispositivo.id);
   return { usuario: sanitizarUsuario(usuario), accessToken, refreshToken };
 }
 
@@ -93,12 +281,14 @@ async function registrarTentativaFalha(usuario) {
   }
 }
 
-async function criarRefreshToken(usuarioId, userAgent, ipOrigem) {
+async function criarRefreshToken(usuarioId, userAgent, ipOrigem, dispositivoId = null) {
   const token = gerarRefreshTokenOpaco();
   const expiraEm = new Date(Date.now() + REFRESH_TOKEN_DIAS * 24 * 60 * 60 * 1000);
 
   await prisma.refreshToken.create({
-    data: { usuarioId, token, userAgent, ipOrigem, expiraEm },
+    // slice: a coluna é VarChar(255) e o header User-Agent pode ser bem maior —
+    // sem cortar, o login estouraria com 500 pra um user-agent longo.
+    data: { usuarioId, token, userAgent: userAgent ? userAgent.slice(0, 255) : userAgent, ipOrigem, expiraEm, dispositivoId },
   });
 
   return token;
@@ -121,10 +311,22 @@ async function renovarAccessToken(refreshToken, userAgent, ipOrigem) {
   // desse usuário, forçando login de novo em todo lugar (contém o estrago em vez de
   // só negar essa tentativa específica).
   if (registro.revogado) {
+    // Exceção: token revogado porque o DONO revogou o aparelho na lista de
+    // dispositivos. O aparelho revogado ainda tentando renovar é esperado e não
+    // indica roubo — sem esta checagem, um aparelho revogado (do invasor, aliás)
+    // derrubaria TODAS as sessões legítimas do dono só por insistir no refresh.
+    if (registro.dispositivoId) {
+      const dispositivo = await prisma.dispositivo.findUnique({ where: { id: registro.dispositivoId } });
+      if (dispositivo?.revogadoEm) {
+        throw new ErroAutenticacao('Refresh token inválido ou expirado', 401);
+      }
+    }
     await prisma.refreshToken.updateMany({
       where: { usuarioId: registro.usuarioId, revogado: false },
       data: { revogado: true },
     });
+    // Possível roubo: os sockets de chat já abertos também caem (não passam pelo refresh).
+    desconectarUsuario(registro.usuarioId);
     throw new ErroAutenticacao('Refresh token inválido ou expirado', 401);
   }
 
@@ -147,11 +349,20 @@ async function renovarAccessToken(refreshToken, userAgent, ipOrigem) {
   await prisma.$transaction([
     prisma.refreshToken.update({ where: { id: registro.id }, data: { revogado: true } }),
     prisma.refreshToken.create({
-      data: { usuarioId: usuario.id, token: novoToken, userAgent, ipOrigem, expiraEm: novaExpiracao },
+      data: {
+        usuarioId: usuario.id,
+        token: novoToken,
+        userAgent: userAgent ? userAgent.slice(0, 255) : userAgent,
+        ipOrigem,
+        expiraEm: novaExpiracao,
+        // A rotação mantém o vínculo com o aparelho — sem isso a sessão "sairia"
+        // da lista de dispositivos na primeira renovação.
+        dispositivoId: registro.dispositivoId,
+      },
     }),
   ]);
 
-  const accessToken = gerarAccessToken(usuario);
+  const accessToken = gerarAccessToken(usuario, registro.dispositivoId);
   return { accessToken, refreshToken: novoToken };
 }
 
@@ -163,34 +374,81 @@ async function logout(refreshToken) {
   });
 }
 
+// Recuperação de senha (e-mail leva DUAS credenciais do mesmo pedido, as duas fazem a
+// mesma coisa e se consomem juntas — usar uma queima a outra):
+//   - código de 6 dígitos, digitado: exige o e-mail, 3 tentativas, guardado como HMAC
+//     (codigoHash). Código curto sozinho é chutável, então o contador é o que protege.
+//   - link com token longo (256 bits), atalho que dispensa digitar: guardado como SHA-256
+//     (token). Inchutável, então não tem contador — e por isso o atacante que queima as
+//     3 tentativas do código não impede o dono de usar o link.
+// Tetos por CONTA, como nos códigos de dispositivo: 5 pedidos/hora e 10/dia.
 async function solicitarRecuperacaoSenha(email) {
   const usuario = await prisma.usuario.findUnique({ where: { email: normalizarEmail(email) } });
 
   // Não revela se o email existe ou não (evita enumeração de contas)
   if (!usuario) return;
 
-  const token = gerarTokenAleatorio();
-  const tokenHash = hashearToken(token);
-  const expiraEm = new Date(Date.now() + RECUPERACAO_SENHA_MINUTOS * 60000);
+  const agora = Date.now();
+  const [naHora, noDia] = await Promise.all([
+    prisma.tokenUsuario.count({ where: { usuarioId: usuario.id, tipo: 'recuperacao_senha', criadoEm: { gt: new Date(agora - 60 * 60 * 1000) } } }),
+    prisma.tokenUsuario.count({ where: { usuarioId: usuario.id, tipo: 'recuperacao_senha', criadoEm: { gt: new Date(agora - 24 * 60 * 60 * 1000) } } }),
+  ]);
+  if (naHora >= LIMITE_CODIGOS_POR_HORA || noDia >= LIMITE_CODIGOS_POR_DIA) {
+    // Resposta idêntica à de sucesso (quem chama não descobre que bateu no teto) e sem
+    // e-mail: o teto também segura quem usa o endpoint pra encher a caixa de entrada alheia.
+    logger.warn({ usuarioId: usuario.id }, '[auth] Teto de pedidos de recuperação de senha atingido');
+    return;
+  }
 
-  // As 3 escritas viram uma transação só: invalida token antigo, cria o novo (com hash no banco),
-  // e grava o evento de email pendente com o token cru — tudo Postgres puro e atômico.
+  const codigo = gerarTokenAleatorio();
+  const token = gerarRefreshTokenOpaco(); // 48 bytes aleatórios em hex
+  const expiraEm = new Date(agora + RECUPERACAO_SENHA_MINUTOS * 60000);
+
+  const baseUrl = (process.env.FRONTEND_URL || origensPermitidas()[0] || 'http://localhost:5173').replace(/\/+$/, '');
+  // Token no fragmento (#), não na query (?): o fragmento nunca vai pro servidor, nem
+  // pro cabeçalho Referer, nem pros logs de acesso — o token só existe no navegador.
+  const linkRedefinicao = `${baseUrl}/redefinir-senha#token=${token}`;
+
+  // As 3 escritas viram uma transação só: invalida pedido antigo, cria o novo (só hashes
+  // no banco), e grava o evento de email pendente com as credenciais cruas.
   await prisma.$transaction([
     prisma.tokenUsuario.updateMany({
       where: { usuarioId: usuario.id, tipo: 'recuperacao_senha', usado: false },
       data: { usado: true },
     }),
     prisma.tokenUsuario.create({
-      data: { usuarioId: usuario.id, tipo: 'recuperacao_senha', token: tokenHash, expiraEm },
+      data: {
+        usuarioId: usuario.id,
+        tipo: 'recuperacao_senha',
+        token: hashearToken(token),
+        codigoHash: hashearCodigo(codigo),
+        expiraEm,
+      },
     }),
     registrarEventoOutbox('email', {
       para: usuario.email,
       assunto: 'Recuperação de senha — MóvelCarente',
       html: `
-        <p>Olá, ${usuario.primeiroNome}!</p>
-        <p>Recebemos um pedido de redefinição de senha. Use o token abaixo (válido por ${RECUPERACAO_SENHA_MINUTOS} minutos):</p>
-        <p><strong>${token}</strong></p>
-        <p>Se você não pediu isso, pode ignorar este email com segurança.</p>
+        <div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; color: #24302b; line-height: 1.6;">
+          <h2 style="color: #1f4d3d; margin-bottom: 16px;">Recuperação de senha</h2>
+          <p>Olá, <strong>${escaparHtml(usuario.primeiroNome)}</strong>!</p>
+          <p>Recebemos um pedido de redefinição de senha. Para escolher uma nova senha, basta clicar no botão abaixo:</p>
+          <div style="margin: 28px 0; text-align: center;">
+            <a href="${linkRedefinicao}" style="display: inline-block; background-color: #1f4d3d; color: #ffffff; padding: 12px 28px; text-decoration: none; border-radius: 6px; font-weight: bold; font-size: 16px;">
+              Redefinir minha senha
+            </a>
+          </div>
+          <p>Ou, se preferir, digite este código na tela de redefinição (junto com o seu e-mail):</p>
+          <div style="background-color: #f7f4ee; border: 1px solid #e3ddc9; padding: 14px; text-align: center; border-radius: 6px; font-size: 24px; letter-spacing: 4px; font-weight: bold; color: #1f4d3d; margin: 16px 0;">
+            ${codigo}
+          </div>
+          <p style="margin-top: 20px; font-size: 13px; color: #5b6b62;">
+            O link e o código valem por ${RECUPERACAO_SENHA_MINUTOS} minutos e só podem ser usados uma vez.<br>
+            Se o botão não funcionar, copie e cole este link no navegador:<br>
+            <span style="word-break: break-all;">${linkRedefinicao}</span>
+          </p>
+          <p style="font-size: 13px; color: #5b6b62;">Se você não pediu isso, pode ignorar este email com segurança — sua senha continua a mesma.</p>
+        </div>
       `,
     }),
   ]);
@@ -199,17 +457,19 @@ async function solicitarRecuperacaoSenha(email) {
   // (nunca por padrão, e nunca só por causa de NODE_ENV) — evita que esquecer de
   // setar NODE_ENV=production num deploy de verdade vire, sozinho, um jeito de
   // qualquer pessoa pedir redefinição de senha de um email que ela souber e ler
-  // o token direto na resposta, sem precisar acessar a caixa de entrada de ninguém.
+  // as credenciais direto na resposta, sem precisar acessar a caixa de entrada de ninguém.
   if (process.env.EXPOR_TOKENS_DEV === 'true') {
-    return { token };
+    return { token, codigo };
   }
 }
 
-// Presença de token/novaSenha e a força da nova senha já foram checadas pelo
-// Joi na rota (/auth/redefinir-senha) — aqui só a validade do token importa.
-async function redefinirSenha({ token, novaSenha }) {
-  const tokenHash = hashearToken(token);
-  const registro = await prisma.tokenUsuario.findUnique({ where: { token: tokenHash } });
+const erroLinkRedefinicao = () => new ErroAutenticacao('Token inválido ou expirado', 401);
+const erroCodigoRedefinicao = () => new ErroAutenticacao('Código inválido ou expirado', 401);
+
+// Link: o token é inchutável, então só confere validade e consome (uso único, atômico —
+// duas requisições simultâneas com o mesmo link: só uma passa).
+async function consumirLinkRedefinicao(token) {
+  const registro = await prisma.tokenUsuario.findUnique({ where: { token: hashearToken(token) } });
 
   if (
     !registro ||
@@ -217,19 +477,60 @@ async function redefinirSenha({ token, novaSenha }) {
     registro.usado ||
     registro.expiraEm < new Date()
   ) {
-    throw new ErroAutenticacao('Token inválido ou expirado', 401);
+    throw erroLinkRedefinicao();
   }
+
+  const consumo = await prisma.tokenUsuario.updateMany({ where: { id: registro.id, usado: false }, data: { usado: true } });
+  if (consumo?.count !== 1) throw erroLinkRedefinicao();
+  return registro;
+}
+
+// Código: 6 dígitos são chutáveis, então (1) exige o e-mail pra saber DE QUEM é o pedido,
+// (2) gasta uma das 3 tentativas ANTES de comparar (update condicional atômico — rajada
+// paralela não ganha tentativas extras) e (3) todo erro devolve a mesma resposta.
+async function consumirCodigoRedefinicao(email, codigo) {
+  const usuario = await prisma.usuario.findUnique({ where: { email: normalizarEmail(email) } });
+  if (!usuario) throw erroCodigoRedefinicao();
+
+  const registro = await prisma.tokenUsuario.findFirst({
+    where: {
+      usuarioId: usuario.id,
+      tipo: 'recuperacao_senha',
+      usado: false,
+      expiraEm: { gt: new Date() },
+      codigoHash: { not: null },
+    },
+    orderBy: { criadoEm: 'desc' },
+  });
+  if (!registro) throw erroCodigoRedefinicao();
+
+  const tentativa = await prisma.tokenUsuario.updateMany({
+    where: { id: registro.id, usado: false, tentativas: { lt: MAX_TENTATIVAS_CODIGO } },
+    data: { tentativas: { increment: 1 } },
+  });
+  if (tentativa?.count !== 1) throw erroCodigoRedefinicao();
+
+  if (!codigosIguais(codigo, registro.codigoHash)) throw erroCodigoRedefinicao();
+
+  const consumo = await prisma.tokenUsuario.updateMany({ where: { id: registro.id, usado: false }, data: { usado: true } });
+  if (consumo?.count !== 1) throw erroCodigoRedefinicao();
+  return registro;
+}
+
+// Forma e força da nova senha e a presença de (token) ou (email + codigo) já foram checadas
+// pelo Joi na rota (/auth/redefinir-senha) — aqui só a validade da credencial importa.
+async function redefinirSenha({ token, email, codigo, novaSenha }) {
+  const registro = token
+    ? await consumirLinkRedefinicao(token)
+    : await consumirCodigoRedefinicao(email, codigo);
 
   const senhaHash = await bcrypt.hash(novaSenha, SALT_ROUNDS);
 
   await prisma.$transaction([
     prisma.usuario.update({
       where: { id: registro.usuarioId },
-      data: { senhaHash, tentativasLoginFalhas: 0, bloqueadoAte: null },
-    }),
-    prisma.tokenUsuario.update({
-      where: { id: registro.id },
-      data: { usado: true },
+      // limiteCodigosZeradoEm: zera os tetos de código de dispositivo (ADR de dispositivos)
+      data: { senhaHash, tentativasLoginFalhas: 0, bloqueadoAte: null, limiteCodigosZeradoEm: new Date() },
     }),
     // Revoga sessões existentes por segurança, forçando novo login em todos os dispositivos
     prisma.refreshToken.updateMany({
@@ -237,6 +538,9 @@ async function redefinirSenha({ token, novaSenha }) {
       data: { revogado: true },
     }),
   ]);
+
+  // Sockets de chat já abertos não passam pelo refresh token: caem junto com as sessões.
+  desconectarUsuario(registro.usuarioId);
 }
 
 // Gera e envia o token de verificação. Chamada tanto pelo registro (usuario.service.js)
@@ -336,6 +640,7 @@ async function verificarEmail(token) {
 module.exports = {
   ErroAutenticacao,
   login,
+  confirmarDispositivo,
   renovarAccessToken,
   logout,
   solicitarRecuperacaoSenha,

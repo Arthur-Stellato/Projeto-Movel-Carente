@@ -22,6 +22,14 @@ function criarUsuarioFake(overrides = {}) {
   };
 }
 
+// Identificador de aparelho no formato que o cookie carrega (64 hex) e o registro
+// "confiável" correspondente — pra os testes de login que só querem exercitar o
+// caminho feliz sem passar pela confirmação por código.
+const ID_APARELHO = 'a'.repeat(64);
+function aparelhoConfiavel(overrides = {}) {
+  return { id: 'disp-1', usuarioId: 'usuario-1', confiavelEm: new Date(), revogadoEm: null, ...overrides };
+}
+
 describe('login', () => {
   test('rejeita com mensagem genérica quando o usuário não existe (evita enumeração de contas)', async () => {
     prisma.usuario.findUnique.mockResolvedValue(null);
@@ -33,10 +41,11 @@ describe('login', () => {
   test('normaliza o email antes de consultar — maiúscula/espaço não deveriam impedir o login', async () => {
     prisma.usuario.findUnique.mockResolvedValue(criarUsuarioFake());
     prisma.usuario.update.mockResolvedValue({});
+    prisma.dispositivo.findUnique.mockResolvedValue(aparelhoConfiavel());
     prisma.refreshToken.create.mockResolvedValue({});
     jest.spyOn(bcrypt, 'compare').mockResolvedValue(true);
 
-    await authService.login({ email: '  Joana@Example.COM  ', senha: '12345678' });
+    await authService.login({ email: '  Joana@Example.COM  ', senha: '12345678', identificadorDispositivo: ID_APARELHO });
 
     expect(prisma.usuario.findUnique).toHaveBeenCalledWith({ where: { email: 'joana@example.com' } });
   });
@@ -93,10 +102,11 @@ describe('login', () => {
     const usuario = criarUsuarioFake({ bloqueadoAte });
     prisma.usuario.findUnique.mockResolvedValue(usuario);
     prisma.usuario.update.mockResolvedValue(usuario);
+    prisma.dispositivo.findUnique.mockResolvedValue(aparelhoConfiavel());
     prisma.refreshToken.create.mockResolvedValue({});
     jest.spyOn(bcrypt, 'compare').mockResolvedValue(true);
 
-    const resultado = await authService.login({ email: 'joana@example.com', senha: '12345678' });
+    const resultado = await authService.login({ email: 'joana@example.com', senha: '12345678', identificadorDispositivo: ID_APARELHO });
 
     expect(resultado.accessToken).toBeDefined();
     expect(resultado.usuario.senhaHash).toBeUndefined(); // sanitizado
@@ -136,10 +146,11 @@ describe('login', () => {
     const usuario = criarUsuarioFake({ tentativasLoginFalhas: 3 });
     prisma.usuario.findUnique.mockResolvedValue(usuario);
     prisma.usuario.update.mockResolvedValue({});
+    prisma.dispositivo.findUnique.mockResolvedValue(aparelhoConfiavel());
     prisma.refreshToken.create.mockResolvedValue({});
     jest.spyOn(bcrypt, 'compare').mockResolvedValue(true);
 
-    const resultado = await authService.login({ email: 'joana@example.com', senha: '12345678' });
+    const resultado = await authService.login({ email: 'joana@example.com', senha: '12345678', identificadorDispositivo: ID_APARELHO });
 
     expect(prisma.usuario.update).toHaveBeenCalledWith({
       where: { id: 'usuario-1' },
@@ -259,13 +270,14 @@ describe('solicitarRecuperacaoSenha', () => {
     expect(prisma.$transaction).toHaveBeenCalled();
   });
 
-  test('com EXPOR_TOKENS_DEV=true, devolve o token na resposta (facilita testar sem checar email)', async () => {
+  test('com EXPOR_TOKENS_DEV=true, devolve token (link) e código na resposta (facilita testar sem checar email)', async () => {
     prisma.usuario.findUnique.mockResolvedValue(criarUsuarioFake());
     prisma.tokenUsuario.updateMany.mockResolvedValue({});
     prisma.tokenUsuario.create.mockResolvedValue({});
 
     const resultado = await authService.solicitarRecuperacaoSenha('joana@example.com');
     expect(resultado.token).toEqual(expect.any(String));
+    expect(resultado.codigo).toMatch(/^\d{6}$/);
   });
 
   test('SEM EXPOR_TOKENS_DEV, não devolve o token — nem fora de produção (NODE_ENV sozinho não é mais suficiente)', async () => {
@@ -322,7 +334,7 @@ describe('redefinirSenha', () => {
     });
     prisma.$transaction.mockImplementation(async (ops) => Promise.all(ops));
     prisma.usuario.update.mockResolvedValue({});
-    prisma.tokenUsuario.update.mockResolvedValue({});
+    prisma.tokenUsuario.updateMany.mockResolvedValue({ count: 1 }); // consumo atômico do token
     prisma.refreshToken.updateMany.mockResolvedValue({});
 
     await authService.redefinirSenha({ token: 'token-valido', novaSenha: 'SenhaForte@123' });

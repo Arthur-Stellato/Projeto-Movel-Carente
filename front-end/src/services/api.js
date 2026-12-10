@@ -25,7 +25,9 @@ export function aoDeslogar(callback) {
   return () => ouvintesDeLogout.delete(callback);
 }
 
-function notificarLogout() {
+// Exportada também pro socket do chat (services/chat.service.js): quando o servidor
+// diz que a sessão acabou (aparelho revogado etc.), ele encerra a sessão local por aqui.
+export function notificarLogout() {
   accessToken = null;
   ouvintesDeLogout.forEach((cb) => cb());
 }

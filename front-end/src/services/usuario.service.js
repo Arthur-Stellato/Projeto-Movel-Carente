@@ -15,6 +15,15 @@ async function alterarSenha(senhaAtual, novaSenha) {
   return data;
 }
 
+async function listarDispositivos() {
+  const { data } = await api.get('/usuarios/me/dispositivos');
+  return data.dispositivos;
+}
+
+async function revogarDispositivo(id) {
+  await api.delete(`/usuarios/me/dispositivos/${id}`);
+}
+
 async function listarEnderecos() {
   const { data } = await api.get('/usuarios/me/enderecos');
   return data.enderecos;
@@ -53,6 +62,8 @@ export const usuarioService = {
   buscarPerfil,
   atualizarPerfil,
   alterarSenha,
+  listarDispositivos,
+  revogarDispositivo,
   listarEnderecos,
   criarEndereco,
   atualizarEndereco,

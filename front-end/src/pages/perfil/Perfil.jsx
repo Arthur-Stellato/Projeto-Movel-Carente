@@ -12,6 +12,7 @@ import { usuarioService } from '../../services/usuario.service';
 import { mensagemDeErro } from '../../services/api';
 import { useToast } from '../../context/ToastContext';
 import { GENEROS } from '../../constants';
+import DispositivosCard from '../../components/perfil/DispositivosCard';
 
 export default function Perfil() {
   const { usuario, atualizarUsuario } = useAuth();
@@ -124,7 +125,7 @@ export default function Perfil() {
         </Card.Body>
       </Card>
 
-      <Card>
+      <Card className="mb-4">
         <Card.Body>
           <Card.Title as="h5">Alterar senha</Card.Title>
           {erroSenha && <Alert variant="danger">{erroSenha}</Alert>}
@@ -145,6 +146,8 @@ export default function Perfil() {
           </Form>
         </Card.Body>
       </Card>
+
+      <DispositivosCard />
     </div>
   );
 }

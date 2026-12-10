@@ -54,8 +54,15 @@ function aguardarEvento(socket, evento) {
 }
 
 function tokenPara(usuarioId) {
-  return gerarAccessToken({ id: usuarioId, tipo: 'usuario' });
+  return gerarAccessToken({ id: usuarioId, tipo: 'usuario' }, DISPOSITIVO_ID);
 }
+
+// ADR de dispositivos: handshake exige `did` no token + aparelho confiável no banco.
+const DISPOSITIVO_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+
+beforeEach(() => {
+  prisma.dispositivo.findFirst.mockResolvedValue({ id: DISPOSITIVO_ID });
+});
 
 const SOLICITACAO_ID = '11111111-1111-4111-8111-111111111111';
 const DOADOR_ID = '22222222-2222-4222-8222-222222222222';

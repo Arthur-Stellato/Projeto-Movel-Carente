@@ -51,6 +51,12 @@ export function AuthProvider({ children }) {
     return perfil;
   }, []);
 
+  const confirmarDispositivo = useCallback(async (email, codigo) => {
+    const perfil = await authService.confirmarDispositivo(email, codigo);
+    setUsuario(perfil);
+    return perfil;
+  }, []);
+
   const registrar = useCallback(async (dados) => authService.registrar(dados), []);
 
   const logout = useCallback(async () => {
@@ -68,6 +74,7 @@ export function AuthProvider({ children }) {
     logado: Boolean(usuario),
     ehAdmin: usuario?.tipo === 'admin',
     login,
+    confirmarDispositivo,
     registrar,
     logout,
     atualizarUsuario,

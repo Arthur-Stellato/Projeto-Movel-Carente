@@ -11,6 +11,14 @@ async function login(email, senha) {
   return data.usuario;
 }
 
+// Aparelho novo: o login responde 403 DISPOSITIVO_NAO_CONFIRMADO e manda um código de
+// 6 dígitos por e-mail; este endpoint troca o código pela sessão (mesmo formato do login).
+async function confirmarDispositivo(email, codigo) {
+  const { data } = await api.post('/auth/confirmar-dispositivo', { email, codigo });
+  setAccessToken(data.accessToken);
+  return data.usuario;
+}
+
 async function refresh() {
   const { data } = await api.post('/auth/refresh');
   setAccessToken(data.accessToken);
@@ -30,8 +38,11 @@ async function esqueciSenha(email) {
   return data.mensagem;
 }
 
-async function redefinirSenha(token, novaSenha) {
-  const { data } = await api.post('/auth/redefinir-senha', { token, novaSenha });
+// O backend aceita UMA das duas credenciais do e-mail: o token do link ({ token }) ou o
+// código de 6 dígitos com o e-mail ({ email, codigo }). Mandar as duas dá 400.
+async function redefinirSenha({ token, email, codigo, novaSenha }) {
+  const credencial = token ? { token } : { email, codigo };
+  const { data } = await api.post('/auth/redefinir-senha', { ...credencial, novaSenha });
   return data;
 }
 
@@ -48,6 +59,7 @@ async function verificarEmail(token) {
 export const authService = {
   registrar,
   login,
+  confirmarDispositivo,
   refresh,
   logout,
   esqueciSenha,

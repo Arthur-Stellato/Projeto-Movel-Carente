@@ -193,6 +193,8 @@ model TokenUsuario {
   expiraEm  DateTime  @map("expira_em")
   usado     Boolean   @default(false)
   criadoEm  DateTime  @default(now()) @map("criado_em")
+  codigoHash String?  @map("codigo_hash") @db.VarChar(64)
+  tentativas Int      @default(0)
 
   usuario Usuario @relation(fields: [usuarioId], references: [id], onDelete: Cascade)
 

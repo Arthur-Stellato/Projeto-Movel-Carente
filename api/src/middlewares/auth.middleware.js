@@ -18,7 +18,7 @@ function autenticar(req, res, next) {
 
   try {
     const payload = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ALGORITMOS_JWT_ACEITOS });
-    req.usuario = { id: payload.sub, tipo: payload.tipo };
+    req.usuario = { id: payload.sub, tipo: payload.tipo, dispositivoId: payload.did || null };
     return next();
   } catch (err) {
     return res.status(401).json({ erro: 'Token de acesso inválido ou expirado' });

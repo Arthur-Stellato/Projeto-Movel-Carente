@@ -10,7 +10,7 @@ import { authService } from '../../services/auth.service';
 import { mensagemDeErro } from '../../services/api';
 
 export default function Login() {
-  const { login } = useAuth();
+  const { login, confirmarDispositivo } = useAuth();
   const navigate = useNavigate();
   const localizacao = useLocation();
   const destino = localizacao.state?.de?.pathname || '/painel';
@@ -22,9 +22,17 @@ export default function Login() {
   const [emailNaoVerificado, setEmailNaoVerificado] = useState(false);
   const [reenviando, setReenviando] = useState(false);
   const [reenviado, setReenviado] = useState(false);
+  // Aparelho novo: depois da senha correta o backend responde 403 e manda um código
+  // de 6 dígitos por e-mail; a tela troca pro passo de digitá-lo.
+  const [etapaCodigo, setEtapaCodigo] = useState(false);
+  const [codigo, setCodigo] = useState('');
+  const [confirmando, setConfirmando] = useState(false);
+  const [codigoReenviado, setCodigoReenviado] = useState(false);
 
-  async function enviar(evento) {
-    evento.preventDefault();
+  // `evento` é opcional: "Reenviar código" chama sem evento, repetindo o login com
+  // o mesmo e-mail/senha (é assim que o backend manda um código novo; vale o mais recente).
+  async function enviar(evento, reenvio = false) {
+    evento?.preventDefault();
     setErro('');
     setEmailNaoVerificado(false);
     setReenviado(false);
@@ -33,15 +41,41 @@ export default function Login() {
       await login(email, senha);
       navigate(destino, { replace: true });
     } catch (err) {
-      // O backend manda um `codigo` só nesse caso específico — checar por ele em
+      // O backend manda um `codigo` nesses casos específicos — checar por ele em
       // vez de comparar o texto da mensagem, que pode mudar sem quebrar o front.
-      if (err.response?.data?.codigo === 'EMAIL_NAO_VERIFICADO') {
-        setEmailNaoVerificado(true);
+      const codigoErro = err.response?.data?.codigo;
+      if (codigoErro === 'DISPOSITIVO_NAO_CONFIRMADO') {
+        setEtapaCodigo(true);
+        setCodigo('');
+        setCodigoReenviado(reenvio);
+      } else {
+        if (codigoErro === 'EMAIL_NAO_VERIFICADO') setEmailNaoVerificado(true);
+        setErro(mensagemDeErro(err));
       }
-      setErro(mensagemDeErro(err));
     } finally {
       setEntrando(false);
     }
+  }
+
+  async function confirmar(evento) {
+    evento.preventDefault();
+    setErro('');
+    setConfirmando(true);
+    try {
+      await confirmarDispositivo(email, codigo);
+      navigate(destino, { replace: true });
+    } catch (err) {
+      setErro(mensagemDeErro(err));
+    } finally {
+      setConfirmando(false);
+    }
+  }
+
+  function voltarParaSenha() {
+    setEtapaCodigo(false);
+    setCodigo('');
+    setSenha('');
+    setErro('');
   }
 
   async function reenviarVerificacao() {
@@ -54,6 +88,51 @@ export default function Login() {
     } finally {
       setReenviando(false);
     }
+  }
+
+  if (etapaCodigo) {
+    return (
+      <AuthLayout titulo="Confirme este dispositivo" subtitulo={`Enviamos um código de 6 dígitos para ${email}.`}>
+        {erro && <Alert variant="danger">{erro}</Alert>}
+        {codigoReenviado && !erro && (
+          <Alert variant="success">
+            <i className="bi bi-envelope-check me-1" /> Novo código enviado — vale só o mais recente.
+          </Alert>
+        )}
+        <Form onSubmit={confirmar}>
+          <Form.Group className="mb-3" controlId="codigo-confirmacao">
+            <Form.Label>Código de confirmação</Form.Label>
+            <Form.Control
+              value={codigo}
+              onChange={(e) => setCodigo(e.target.value.replace(/\D/g, '').slice(0, 6))}
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              placeholder="000000"
+              pattern="\d{6}"
+              required
+              autoFocus
+            />
+            <Form.Text>
+              Vale por 15 minutos e tem 3 tentativas. Depois de confirmar, este aparelho fica salvo como
+              confiável (dá pra removê-lo depois em Meu perfil).
+            </Form.Text>
+          </Form.Group>
+          <Button type="submit" variant="primary" className="w-100 mb-2" disabled={confirmando || codigo.length !== 6}>
+            {confirmando && <Spinner animation="border" size="sm" className="me-2" />}
+            Confirmar e entrar
+          </Button>
+          <Button type="button" variant="link" className="w-100" onClick={() => enviar(null, true)} disabled={entrando}>
+            {entrando && <Spinner animation="border" size="sm" className="me-2" />}
+            Reenviar código
+          </Button>
+        </Form>
+        <p className="text-center mt-3 mb-0 small text-secondary">
+          <Button type="button" variant="link" size="sm" className="p-0" onClick={voltarParaSenha}>
+            Voltar
+          </Button>
+        </p>
+      </AuthLayout>
+    );
   }
 
   return (

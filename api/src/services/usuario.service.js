@@ -5,6 +5,7 @@ const { registrarAuditoria } = require('../lib/auditoria');
 const { normalizarEmail, apenasDigitos, normalizarCnpj } = require('../lib/validadores');
 const { normalizarPaginacao } = require('../lib/paginacao');
 const logger = require('../lib/logger');
+const { desconectarUsuario, desconectarDispositivo } = require('../lib/sessoesSocket');
 
 const authService = require('./auth.service');
 const cepService = require('./cep.service');
@@ -113,9 +114,80 @@ async function alterarSenha(usuarioId, { senhaAtual, novaSenha }) {
 
   // Mesma política do "esqueci minha senha": trocar a senha revoga as demais sessões.
   await prisma.$transaction([
-    prisma.usuario.update({ where: { id: usuarioId }, data: { senhaHash: novaSenhaHash } }),
+    // limiteCodigosZeradoEm: zera os tetos de código de dispositivo (ADR de dispositivos)
+    prisma.usuario.update({ where: { id: usuarioId }, data: { senhaHash: novaSenhaHash, limiteCodigosZeradoEm: new Date() } }),
     prisma.refreshToken.updateMany({ where: { usuarioId, revogado: false }, data: { revogado: true } }),
   ]);
+
+  // Sockets de chat já abertos não passam pelo refresh token: caem junto com as sessões.
+  desconectarUsuario(usuarioId);
+}
+
+// ============================================================
+// Dispositivos confiáveis (ADR de dispositivos)
+// ============================================================
+
+// Só aparelhos que o dono já confirmou (confiavelEm) e não revogou — um aparelho
+// que só pediu código nunca teve acesso, então não aparece. `sessaoAtiva` quer dizer
+// "tem refresh token vivo", não "está usando agora". `atual` compara com o `did`
+// do access token da requisição.
+async function listarDispositivos(usuarioId, dispositivoAtualId = null) {
+  const agora = new Date();
+  const dispositivos = await prisma.dispositivo.findMany({
+    where: { usuarioId, confiavelEm: { not: null }, revogadoEm: null },
+    orderBy: { ultimoAcessoEm: 'desc' },
+    select: {
+      id: true,
+      nome: true,
+      criadoEm: true,
+      confiavelEm: true,
+      ultimoAcessoEm: true,
+      refreshTokens: {
+        where: { revogado: false, expiraEm: { gt: agora } },
+        orderBy: { criadoEm: 'desc' },
+        take: 1,
+        select: { ipOrigem: true },
+      },
+    },
+  });
+
+  return dispositivos.map(({ refreshTokens, ...d }) => ({
+    ...d,
+    atual: d.id === dispositivoAtualId,
+    sessaoAtiva: refreshTokens.length > 0,
+    ultimoIp: refreshTokens[0]?.ipOrigem ?? null,
+  }));
+}
+
+// O filtro por usuarioId no findFirst é o que impede o IDOR: id de dispositivo de
+// outra conta responde 404, igual a um id que não existe.
+async function revogarDispositivo(usuarioId, dispositivoId, { ipOrigem, userAgent } = {}) {
+  const dispositivo = await prisma.dispositivo.findFirst({ where: { id: dispositivoId, usuarioId } });
+  if (!dispositivo) throw new ErroUsuario('Dispositivo não encontrado', 404);
+
+  await prisma.$transaction([
+    prisma.dispositivo.update({
+      where: { id: dispositivo.id },
+      data: { revogadoEm: new Date(), confiavelEm: null },
+    }),
+    prisma.refreshToken.updateMany({
+      where: { dispositivoId: dispositivo.id, revogado: false },
+      data: { revogado: true },
+    }),
+    prisma.eventoAcesso.create({
+      data: {
+        usuarioId,
+        dispositivoId: dispositivo.id,
+        tipo: 'dispositivo_revogado',
+        ipOrigem,
+        userAgent: userAgent ? userAgent.slice(0, 255) : null,
+      },
+    }),
+  ]);
+
+  // Derruba os sockets deste aparelho já abertos; um socket novo com o access token
+  // ainda válido é recusado no handshake (que confere o aparelho no banco).
+  desconectarDispositivo(dispositivo.id);
 }
 
 // ============================================================
@@ -269,6 +341,7 @@ async function desativarConta(usuarioId, adminId) {
     prisma.refreshToken.updateMany({ where: { usuarioId, revogado: false }, data: { revogado: true } }),
   ]);
 
+  desconectarUsuario(usuarioId);
   await registrarAuditoria(adminId, 'desativou_usuario', 'usuarios', usuarioId, { email: usuario.email });
 }
 
@@ -286,6 +359,8 @@ module.exports = {
   buscarPerfil,
   atualizarPerfil,
   alterarSenha,
+  listarDispositivos,
+  revogarDispositivo,
   listarEnderecos,
   criarEndereco,
   atualizarEndereco,

@@ -15,13 +15,16 @@ function criarModelMock(metodos) {
   return model;
 }
 
-const METODOS_PADRAO = ['findUnique', 'findFirst', 'findMany', 'create', 'createMany', 'update', 'updateMany', 'upsert', 'delete', 'count', 'groupBy'];
+const METODOS_PADRAO = ['findUnique', 'findFirst', 'findMany', 'create', 'createMany', 'update', 'updateMany', 'upsert', 'delete', 'deleteMany', 'count', 'groupBy'];
 
 const prisma = {
   usuario: criarModelMock(METODOS_PADRAO),
   endereco: criarModelMock(METODOS_PADRAO),
   tokenUsuario: criarModelMock(METODOS_PADRAO),
   refreshToken: criarModelMock(METODOS_PADRAO),
+  dispositivo: criarModelMock(METODOS_PADRAO),
+  codigoDispositivo: criarModelMock(METODOS_PADRAO),
+  eventoAcesso: criarModelMock(METODOS_PADRAO),
   contaOauth: criarModelMock(METODOS_PADRAO),
   logAuditoria: criarModelMock(METODOS_PADRAO),
   categoria: criarModelMock(METODOS_PADRAO),

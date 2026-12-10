@@ -52,4 +52,23 @@ function limparCookieRefreshToken(res) {
   res.clearCookie(NOME_COOKIE_REFRESH, opcoesSemMaxAge);
 }
 
-module.exports = { NOME_COOKIE_REFRESH, definirCookieRefreshToken, limparCookieRefreshToken };
+// Cookie do aparelho: mesmas opções do refresh (httpOnly, path /auth, sameSite/secure
+// conforme COOKIE_CROSS_SITE), mas dura 1 ano e NÃO é limpo no logout — a confiança
+// no aparelho sobrevive a sair da conta, senão todo logout pediria código de novo.
+const NOME_COOKIE_DISPOSITIVO = 'dispositivoId';
+const DISPOSITIVO_COOKIE_DIAS = 365;
+
+function definirCookieDispositivo(res, identificador) {
+  res.cookie(NOME_COOKIE_DISPOSITIVO, identificador, {
+    ...opcoesCookieRefresh(),
+    maxAge: DISPOSITIVO_COOKIE_DIAS * 24 * 60 * 60 * 1000,
+  });
+}
+
+module.exports = {
+  NOME_COOKIE_REFRESH,
+  NOME_COOKIE_DISPOSITIVO,
+  definirCookieRefreshToken,
+  limparCookieRefreshToken,
+  definirCookieDispositivo,
+};

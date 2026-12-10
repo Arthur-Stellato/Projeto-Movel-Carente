@@ -29,6 +29,27 @@ async function alterarSenha(req, res) {
   }
 }
 
+async function listarDispositivos(req, res) {
+  try {
+    const dispositivos = await usuarioService.listarDispositivos(req.usuario.id, req.usuario.dispositivoId);
+    return res.status(200).json({ dispositivos });
+  } catch (err) {
+    return tratarErro(err, res);
+  }
+}
+
+async function revogarDispositivo(req, res) {
+  try {
+    await usuarioService.revogarDispositivo(req.usuario.id, req.params.id, {
+      ipOrigem: req.ip,
+      userAgent: req.headers['user-agent'],
+    });
+    return res.status(204).send();
+  } catch (err) {
+    return tratarErro(err, res);
+  }
+}
+
 async function listarEnderecos(req, res) {
   try {
     const enderecos = await usuarioService.listarEnderecos(req.usuario.id);
@@ -97,6 +118,8 @@ module.exports = {
   buscarPerfil,
   atualizarPerfil,
   alterarSenha,
+  listarDispositivos,
+  revogarDispositivo,
   listarEnderecos,
   criarEndereco,
   atualizarEndereco,

@@ -34,15 +34,16 @@ export default function EsqueciSenha() {
 
   if (enviado) {
     return (
-      <AuthLayout titulo="Verifique seu email" subtitulo="Se esse email tiver uma conta, enviamos um código de recuperação.">
+      <AuthLayout titulo="Verifique seu email" subtitulo="Se esse email tiver uma conta, enviamos um link e um código de recuperação.">
         <Alert variant="success" className="d-flex align-items-start gap-2">
           <i className="bi bi-envelope-check fs-5" />
           <span>
-            Confira sua caixa de entrada (e o spam) pelo código, depois use o link abaixo pra definir a nova senha.
+            Confira sua caixa de entrada (e o spam): é só clicar em "Redefinir minha senha" no email. Se preferir,
+            digite o código de 6 dígitos na próxima tela.
           </span>
         </Alert>
-        <Button as={Link} to="/redefinir-senha" variant="primary" className="w-100 mt-2">
-          Já tenho o código
+        <Button as={Link} to="/redefinir-senha" state={{ email }} variant="primary" className="w-100 mt-2">
+          Digitar o código
         </Button>
         <p className="text-center mt-4 mb-0 small text-secondary">
           <Link to="/entrar">Voltar para o login</Link>
@@ -52,7 +53,7 @@ export default function EsqueciSenha() {
   }
 
   return (
-    <AuthLayout titulo="Esqueceu sua senha?" subtitulo="Digite seu email e mandamos um código pra você redefinir.">
+    <AuthLayout titulo="Esqueceu sua senha?" subtitulo="Digite seu email e mandamos um link e um código pra você redefinir.">
       {erro && <Alert variant="danger">{erro}</Alert>}
       <Form onSubmit={enviar}>
         <Form.Group className="mb-3">
@@ -61,7 +62,7 @@ export default function EsqueciSenha() {
         </Form.Group>
         <Button type="submit" variant="primary" className="w-100 mt-2" disabled={enviando}>
           {enviando && <Spinner animation="border" size="sm" className="me-2" />}
-          Enviar código
+          Enviar
         </Button>
       </Form>
       <p className="text-center mt-4 mb-0 small text-secondary">

@@ -79,6 +79,60 @@ router.patch('/me/senha', validar(usuarioValidation.alterarSenha), usuarioContro
 
 /**
  * @swagger
+ * /usuarios/me/dispositivos:
+ *   get:
+ *     summary: Lista os dispositivos confiáveis da conta (com ou sem sessão ativa)
+ *     description: >
+ *       Só aparecem dispositivos já confirmados por código e não revogados. `sessaoAtiva` indica
+ *       refresh token vivo (não "em uso agora"); `atual` marca o dispositivo da requisição.
+ *     tags: [Usuários]
+ *     security: [{ bearerAuth: [] }]
+ *     responses:
+ *       200:
+ *         description: Lista de dispositivos
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 dispositivos:
+ *                   type: array
+ *                   items:
+ *                     type: object
+ *                     properties:
+ *                       id: { type: string, format: uuid }
+ *                       nome: { type: string, nullable: true, example: "Chrome em Windows" }
+ *                       criadoEm: { type: string, format: date-time }
+ *                       confiavelEm: { type: string, format: date-time }
+ *                       ultimoAcessoEm: { type: string, format: date-time }
+ *                       atual: { type: boolean }
+ *                       sessaoAtiva: { type: boolean }
+ *                       ultimoIp: { type: string, nullable: true }
+ */
+router.get('/me/dispositivos', usuarioController.listarDispositivos);
+
+/**
+ * @swagger
+ * /usuarios/me/dispositivos/{id}:
+ *   delete:
+ *     summary: Revoga um dispositivo da conta
+ *     description: >
+ *       Tira a confiança do dispositivo e revoga os refresh tokens dele. As conexões de chat (WebSocket)
+ *       desse dispositivo caem na hora, e uma nova conexão com o mesmo access token é recusada no handshake.
+ *       Nas rotas REST o access token já emitido continua válido até expirar (15 min). No próximo login,
+ *       o dispositivo precisa de novo código.
+ *     tags: [Usuários]
+ *     security: [{ bearerAuth: [] }]
+ *     parameters:
+ *       - { in: path, name: id, required: true, schema: { type: string, format: uuid } }
+ *     responses:
+ *       204: { description: "Dispositivo revogado" }
+ *       404: { description: "Dispositivo não encontrado (inclui dispositivo de outra conta)", content: { application/json: { schema: { $ref: '#/components/schemas/Erro' } } } }
+ */
+router.delete('/me/dispositivos/:id', validarUuidParam('id'), usuarioController.revogarDispositivo);
+
+/**
+ * @swagger
  * /usuarios/me/enderecos:
  *   get:
  *     summary: Lista os endereços do usuário autenticado

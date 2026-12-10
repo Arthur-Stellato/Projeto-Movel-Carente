@@ -7,6 +7,17 @@ const { buscarSolicitacaoComItem, ehParticipante } = require('../lib/participant
 const mensagemService = require('../services/mensagem.service');
 const mensagemValidation = require('../validations/mensagem.validation');
 const { clienteRedis } = require('../config/rateLimiter');
+const prisma = require('../lib/prisma');
+const { salaUsuario, salaDispositivo, registrarIo } = require('../lib/sessoesSocket');
+
+// Erro de handshake com um `codigo` em err.data: o socket.io-client entrega isso em
+// connect_error.data, então o front decide sem ler texto — TOKEN_* pede renovar o
+// token; SESSAO_ENCERRADA (aparelho revogado, conta desativada) pede logout.
+function erroDeHandshake(mensagem, codigo) {
+  const erro = new Error(mensagem);
+  erro.data = { codigo };
+  return erro;
+}
 
 function nomeDaSala(solicitacaoId) {
   return `solicitacao:${solicitacaoId}`;
@@ -70,24 +81,73 @@ function configurarSocket(servidorHttp) {
     cors: { origin: origensPermitidas(), credentials: true },
   });
 
+  registrarIo(io);
+
   // Roda uma vez, na conexão — bem diferente do middleware HTTP, que roda a
   // cada requisição. Uma vez que passa daqui, socket.usuario fica disponível
   // pelo resto da vida da conexão (não precisa reverificar a cada evento).
-  io.use((socket, next) => {
+  //
+  // ADR de dispositivos: só assinatura + exp não bastam. O access token de um
+  // aparelho revogado continua válido por até 15 min, então o handshake também
+  // confere no banco que o aparelho do token ainda é confiável, é do dono do
+  // token e que a conta segue ativa. Uma query por CONEXÃO (não por evento), e só
+  // depois de a assinatura ser válida — token lixo nunca chega no banco.
+  // Fail-closed: se o banco falhar, recusa (segurança vale mais que o chat aqui).
+  io.use(async (socket, next) => {
     const token = socket.handshake.auth?.token;
     if (!token) {
-      return next(new Error('Token de acesso não fornecido'));
+      return next(erroDeHandshake('Token de acesso não fornecido', 'TOKEN_AUSENTE'));
     }
+
+    let usuario;
     try {
-      socket.usuario = verificarAccessToken(token);
-      return next();
+      usuario = verificarAccessToken(token);
     } catch {
-      return next(new Error('Token de acesso inválido ou expirado'));
+      return next(erroDeHandshake('Token de acesso inválido ou expirado', 'TOKEN_INVALIDO'));
     }
+
+    // Token sem `did` = não nasceu de um aparelho confirmado (ex: emitido antes da
+    // feature de dispositivos; vive no máximo 15 min). Não há outro caminho que
+    // emita access token sem aparelho.
+    if (!usuario.dispositivoId) {
+      return next(erroDeHandshake('Token de acesso inválido ou expirado', 'TOKEN_INVALIDO'));
+    }
+
+    try {
+      const dispositivo = await prisma.dispositivo.findFirst({
+        where: {
+          id: usuario.dispositivoId,
+          usuarioId: usuario.id,
+          confiavelEm: { not: null },
+          revogadoEm: null,
+          usuario: { ativo: true, deletadoEm: null },
+        },
+        select: { id: true },
+      });
+      if (!dispositivo) {
+        return next(erroDeHandshake('Sessão encerrada. Faça login novamente.', 'SESSAO_ENCERRADA'));
+      }
+    } catch (err) {
+      logger.error({ err, usuarioId: usuario.id }, '[socket] Falha ao conferir o dispositivo no handshake — conexão recusada (fail-closed)');
+      return next(erroDeHandshake('Não foi possível validar a sessão agora. Tente novamente.', 'ERRO_INTERNO'));
+    }
+
+    socket.usuario = usuario;
+    return next();
   });
 
   io.on('connection', (socket) => {
     logger.info({ usuarioId: socket.usuario.id }, 'Socket conectado');
+
+    // Salas de sessão (não são conversas): permitem derrubar este socket de fora
+    // quando o aparelho é revogado, a senha muda ou a conta é desativada — ver
+    // src/lib/sessoesSocket.js. O 'disconnecting' lá embaixo só trata salas
+    // 'solicitacao:', então estas não interferem na presença.
+    // ponytail: entre o fim do handshake e este join há uma janela de milissegundos em
+    // que um revoke simultâneo não alcança o socket (ainda não está na sala). Fechar
+    // exigiria rechecar o banco aqui; o access token vence em 15 min de qualquer jeito.
+    socket.join(salaUsuario(socket.usuario.id));
+    socket.join(salaDispositivo(socket.usuario.dispositivoId));
 
     // Fase 11: entra na sala rastreando presença (não é só socket.join cru).
     // Idempotente do jeito certo: se ESTE socket já estava na sala, não

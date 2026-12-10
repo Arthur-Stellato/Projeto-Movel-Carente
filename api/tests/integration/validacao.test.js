@@ -244,17 +244,48 @@ describe('POST /auth/esqueci-senha', () => {
 });
 
 describe('POST /auth/redefinir-senha', () => {
-  test('rejeita token e nova senha ausentes', async () => {
+  const TOKEN_LINK = 'a'.repeat(96);
+
+  test('rejeita pedido sem credencial e sem nova senha', async () => {
     const res = await request(app).post('/auth/redefinir-senha').send({});
     expect(res.status).toBe(400);
-    expect(res.body.erro).toMatch(/Token e nova senha são obrigatórios/);
+    expect(res.body.erro).toMatch(/Nova senha é obrigatória/);
+    expect(res.body.erro).toMatch(/Informe o link recebido por email, ou o email e o código/);
     expect(prismaFoiChamado()).toBe(false);
   });
 
   test('rejeita nova senha fraca mesmo com token presente', async () => {
-    const res = await request(app).post('/auth/redefinir-senha').send({ token: 'abc', novaSenha: '123' });
+    const res = await request(app).post('/auth/redefinir-senha').send({ token: TOKEN_LINK, novaSenha: '123' });
     expect(res.status).toBe(400);
     expect(res.body.erro).toMatch(/A senha deve ter no mínimo 8 caracteres/);
+    expect(prismaFoiChamado()).toBe(false);
+  });
+
+  test('código sem e-mail: 400 (o código sozinho não identifica de quem é o pedido)', async () => {
+    const res = await request(app).post('/auth/redefinir-senha').send({ codigo: '123456', novaSenha: 'SenhaForte@123' });
+    expect(res.status).toBe(400);
+    expect(res.body.erro).toMatch(/Informe também o email junto com o código/);
+    expect(prismaFoiChamado()).toBe(false);
+  });
+
+  test('link e código ao mesmo tempo: 400', async () => {
+    const res = await request(app).post('/auth/redefinir-senha')
+      .send({ token: TOKEN_LINK, email: 'a@b.com', codigo: '123456', novaSenha: 'SenhaForte@123' });
+    expect(res.status).toBe(400);
+    expect(res.body.erro).toMatch(/OU o email e o código/);
+    expect(prismaFoiChamado()).toBe(false);
+  });
+
+  test.each([['5 dígitos', '12345'], ['7 dígitos', '1234567'], ['com letra', '12a456']])('código %s: 400', async (_nome, codigo) => {
+    const res = await request(app).post('/auth/redefinir-senha').send({ email: 'a@b.com', codigo, novaSenha: 'SenhaForte@123' });
+    expect(res.status).toBe(400);
+    expect(res.body.erro).toMatch(/Código deve ter 6 dígitos/);
+    expect(prismaFoiChamado()).toBe(false);
+  });
+
+  test('o código de 6 dígitos colado no campo token (contrato antigo) é recusado sem consultar o banco', async () => {
+    const res = await request(app).post('/auth/redefinir-senha').send({ token: '123456', novaSenha: 'SenhaForte@123' });
+    expect(res.status).toBe(400);
     expect(prismaFoiChamado()).toBe(false);
   });
 });
